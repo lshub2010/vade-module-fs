@@ -17,7 +17,7 @@
           "type": "object"
         },
         "name": "fs_list",
-        "risk": "low",
+        "risk": "medium",
         "timeout_ms": 10000
       },
       {
@@ -36,7 +36,7 @@
           "type": "object"
         },
         "name": "fs_stat",
-        "risk": "low",
+        "risk": "medium",
         "timeout_ms": 10000
       },
       {
@@ -59,7 +59,7 @@
           "type": "object"
         },
         "name": "fs_read",
-        "risk": "low",
+        "risk": "medium",
         "timeout_ms": 10000
       },
       {
@@ -111,6 +111,33 @@
         "name": "fs_delete",
         "risk": "high",
         "timeout_ms": 15000
+      },
+      {
+        "description": "在授权目录内按文件名通配符搜索普通文件，仅返回相对路径；不跟随软链、不读取内容，超限标记 truncated",
+        "idempotent": true,
+        "input_schema": {
+          "additionalProperties": false,
+          "properties": {
+            "limit": {
+              "default": 50,
+              "type": "integer"
+            },
+            "pattern": {
+              "type": "string"
+            },
+            "root": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "pattern"
+          ],
+          "type": "object"
+        },
+        "name": "fs_search",
+        "risk": "medium",
+        "timeout_ms": 30000
       }
     ]
   },

@@ -1,18 +1,27 @@
 # fs module
 
-在**白名单根目录**内提供 `list` / `stat` / `read` / `write` / `delete`。
-模块的价值不在五个工具，而在那条边界：`../../etc/passwd`、绝对路径越界、
+在**白名单根目录**内提供 `list` / `stat` / `read` / `write` / `delete` / `search`。
+模块的价值不在六个工具，而在那条边界：`../../etc/passwd`、绝对路径越界、
 指向外部的软链，全部必须在 `Path.resolve()` 之后被拒。
 
 ## 工具
 
 | 工具 | 逻辑面 | 签名 | 结果 | risk | idempotent |
 |---|---|---|---|---|---|
-| `fs_list` | `fs.list` | `fs_list(path: str)` | `{entries:[{name,kind,size,mtime}], truncated}` | low | true |
-| `fs_stat` | `fs.stat` | `fs_stat(path: str)` | `{kind,size,mtime,mode}` | low | true |
-| `fs_read` | `fs.read` | `fs_read(path: str, max_bytes: int = 32768)` | `{text,bytes,truncated}` | low | true |
+| `fs_list` | `fs.list` | `fs_list(path: str)` | `{entries:[{name,kind,size,mtime}], truncated}` | medium | true |
+| `fs_stat` | `fs.stat` | `fs_stat(path: str)` | `{kind,size,mtime,mode}` | medium | true |
+| `fs_read` | `fs.read` | `fs_read(path: str, max_bytes: int = 32768)` | `{text,bytes,truncated}` | medium | true |
 | `fs_write` | `fs.write` | `fs_write(path: str, content: str, create_parents: bool = false)` | `{bytes,created}` | **high** | **false** |
 | `fs_delete` | `fs.delete` | `fs_delete(path: str, recursive: bool = false)` | `{deleted}` | **high** | true |
+| `fs_search` | `search_files` | `fs_search(pattern: str, root: str = "", limit: int = 50)` | `{matches: [str], truncated}` | medium | true |
+
+按 REQ-001 A14，只读工具标为 medium，写入和删除仍为 high。搜索按文件名（如
+`*.md`）匹配，仅返回相对于搜索起点的普通文件路径，不读文件内容、不往下跟随软链。
+限制为 1–200 个结果、8 层子目录、累计扫描 10000 个目录项及 48 KiB JSON；超限或
+子目录不可访问时 `truncated: true`。各入口拒绝整卷根目录配置，屏蔽
+`.ssh`、`.git`、`.env`、`.env.*`、`id_rsa`。搜索还会跳过隐藏项。
+仍须为 FS_ROOTS 配置专用非敏感目录。搜索使用 Linux/macOS 的目录文件描述符；
+缺少安全遍历原语时返回 `UNSUPPORTED`。
 
 **名字为什么是下划线**：SDK 的 `ToolSpec` 只接受 `^[a-z][a-z0-9_]{0,63}$`，
 `.` 不合法，所以 `fs.list` 在 manifest 里的真名是 `fs_list`；module_id 是
@@ -151,10 +160,12 @@ modules/fs/
 ## 运行
 
 ```bash
-pip install -e sdk/python          # 或 pip install "vade-sdk==0.1.*"
-pip install -e modules/fs
+# 在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 ../wheels。
+# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
+# Python 绑定和本机原生库；只用独立模式可省略 [core]。
+python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
 
-pytest modules/fs/tests -q         # 70 passed（无 core；无 SDK 时 server 测试 skip）
+pytest tests -q         # 70 passed（无 core；无 SDK 时 server 测试 skip）
 python -m fs_module --check        # exit 0，并把 manifest 打到 stdout
 
 FS_ROOTS=/data/workspace \
