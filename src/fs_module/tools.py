@@ -21,6 +21,7 @@ happens — escape failures deliberately name no path at all.
 from __future__ import annotations
 
 import errno
+import fnmatch
 import json
 import os
 import shutil
@@ -38,6 +39,7 @@ __all__ = [
     "configured_roots",
     "resolve_path",
     "fs_list",
+    "fs_search",
     "fs_stat",
     "fs_read",
     "fs_write",
@@ -66,6 +68,15 @@ DEFAULT_MAX_BYTES = 32_768
 #: applied; `truncated` says whether the directory had more. Reading a
 #: directory is otherwise unbounded work.
 MAX_LIST_ENTRIES = 10_000
+MAX_SEARCH_DEPTH = 8
+MAX_SEARCH_ENTRIES = 10_000
+MAX_SEARCH_RESULTS = 200
+_DENIED = frozenset({".ssh", ".git", ".env", "id_rsa"})
+
+
+def _denied(name: str) -> bool:
+    return name.casefold() in _DENIED or name.casefold().startswith(".env.")
+
 
 #: One plaintext frame of the v1 transport is 65519 bytes and v1 has no
 #: fragmentation. Kept as a documented constant next to `MAX_RESULT_BYTES` so
@@ -155,8 +166,10 @@ def configured_roots() -> tuple[Path, ...]:
     for chunk in _split_roots(raw):
         try:
             resolved = Path(chunk).resolve(strict=False)
-        except OSError:  # unresolvable root cannot widen the boundary
+        except (OSError, RuntimeError):  # unresolvable root cannot widen the boundary
             continue
+        if resolved == resolved.parent or any(_denied(part) for part in resolved.parts):
+            continue  # never expose a whole volume or a protected directory
         if resolved not in roots:
             roots.append(resolved)
     return tuple(roots)
@@ -183,6 +196,8 @@ def resolve_path(path: Any) -> tuple[Path, Path, str]:
         )
 
     candidate = Path(text)
+    if any(_denied(part) for part in candidate.parts):
+        raise ToolFailure("PERMISSION_DENIED", "path is protected")
     if not candidate.is_absolute():
         candidate = roots[0] / candidate
 
@@ -201,6 +216,8 @@ def resolve_path(path: Any) -> tuple[Path, Path, str]:
 
     for root in roots:
         if real == root or real.is_relative_to(root):
+            if any(_denied(part) for part in real.relative_to(root).parts):
+                raise ToolFailure("PERMISSION_DENIED", "path is protected")
             relative = "." if real == root else real.relative_to(root).as_posix()
             return real, root, relative
 
@@ -280,6 +297,7 @@ def _fit_text_to_budget(text: str) -> dict[str, Any]:
 @tool(
     "fs_list",
     "列出目录下的直接子项（不递归）：name/kind/size/mtime；超过 10000 条或结果超过 48 KiB 截断",
+    risk="medium",
     timeout_ms=10_000,
     idempotent=True,
 )
@@ -297,15 +315,17 @@ def fs_list(path: str) -> dict[str, Any]:
     truncated = False
     try:
         with os.scandir(real) as iterator:
-            for entry in iterator:
+            for index, entry in enumerate(iterator):
                 # Stop *before* appending the (MAX+1)-th entry: scanning a
                 # million-entry directory must cost 10 000 records, not a
                 # million. The lost determinism is documented: with more than
                 # the cap the caller gets the first `MAX_LIST_ENTRIES` in
                 # directory order, sorted by name.
-                if len(entries) >= MAX_LIST_ENTRIES:
+                if index >= MAX_LIST_ENTRIES:
                     truncated = True
                     break
+                if _denied(entry.name):
+                    continue
                 try:
                     # follow_symlinks=False: the entry is described by its own
                     # inode, so a link to /etc cannot even be measured outside.
@@ -353,6 +373,7 @@ def fs_list(path: str) -> dict[str, Any]:
 @tool(
     "fs_stat",
     "返回路径的 kind/size/mtime/mode（软链先解析，越界软链拒绝）",
+    risk="medium",
     timeout_ms=10_000,
     idempotent=True,
 )
@@ -374,6 +395,7 @@ def fs_stat(path: str) -> dict[str, Any]:
 @tool(
     "fs_read",
     "读取 UTF-8 文本文件；超过 max_bytes 截断，二进制或非法 UTF-8 拒绝",
+    risk="medium",
     timeout_ms=10_000,
     idempotent=True,
 )
@@ -533,6 +555,99 @@ def fs_delete(path: str, recursive: bool = False) -> dict[str, Any]:
     return {"deleted": True}
 
 
+@tool(
+    "fs_search",
+    "在授权目录内按文件名通配符搜索普通文件，仅返回相对路径；不跟随软链、不读取内容，超限标记 truncated",
+    risk="medium",
+    timeout_ms=30_000,
+    idempotent=True,
+)
+def fs_search(pattern: str, root: str = "", limit: int = 50) -> dict[str, Any]:
+    """Bounded filename search, relative to the requested search directory.
+
+    Directory descriptors pin each step. No glob expansion, file content
+    reads, symlink descent, or caller-supplied path in the match expression.
+    """
+    pattern = _require_str(pattern, "pattern")
+    if not 1 <= len(pattern) <= 255 or any(c in pattern for c in ("/", "\\", "\0")):
+        raise ToolFailure("INVALID_ARGUMENT", "pattern must be a filename pattern of 1..255 characters")
+    if not 1 <= _require_int(limit, "limit") <= MAX_SEARCH_RESULTS:
+        raise ToolFailure("INVALID_ARGUMENT", f"limit must be within [1, {MAX_SEARCH_RESULTS}]")
+    real, anchor, relative = resolve_path(root)
+    if any(part.startswith(".") for part in real.relative_to(anchor).parts):
+        raise ToolFailure("PERMISSION_DENIED", "search root is hidden")
+    if os.scandir not in os.supports_fd or os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        raise ToolFailure("UNSUPPORTED", "safe directory search is not available on this platform")
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    matches: list[str] = []
+    remaining = MAX_SEARCH_ENTRIES
+    spent = _json_bytes({"matches": [], "truncated": False})
+    truncated = False
+
+    def visit(fd: int, prefix: str, depth: int) -> bool:
+        nonlocal remaining, spent, truncated
+        children: list[tuple[str, bool]] = []
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if not remaining:
+                    truncated = True
+                    break
+                remaining -= 1
+                if entry.name.startswith(".") or _denied(entry.name) or entry.is_symlink():
+                    continue
+                try:
+                    entry.name.encode("utf-8")
+                except UnicodeEncodeError:
+                    truncated = True
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    children.append((entry.name, True))
+                elif entry.is_file(follow_symlinks=False) and fnmatch.fnmatchcase(entry.name, pattern):
+                    children.append((entry.name, False))
+
+        for name, is_dir in sorted(children):
+            path = prefix + name
+            if is_dir:
+                if depth >= MAX_SEARCH_DEPTH or not remaining:
+                    truncated = True
+                    continue
+                try:
+                    child = os.open(name, flags, dir_fd=fd)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.EACCES, errno.EPERM):
+                        raise
+                    truncated = True  # inaccessible or changed since scandir
+                    continue
+                try:
+                    if not visit(child, path + "/", depth + 1):
+                        return False
+                finally:
+                    os.close(child)
+            else:
+                cost = _json_bytes(path) + bool(matches)
+                if len(matches) >= limit or spent + cost > MAX_RESULT_BYTES:
+                    truncated = True
+                    return False
+                matches.append(path)
+                spent += cost
+        return True
+
+    try:
+        directory = os.open(anchor, flags)
+        try:
+            for part in real.relative_to(anchor).parts:
+                child = os.open(part, flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            visit(directory, "", 0)
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        _raise_os(exc, relative)
+    return {"matches": sorted(matches), "truncated": truncated}
+
+
 def all_tools() -> tuple[Callable[..., Any], ...]:
     """Every decorated tool, in declaration order (manifest order is stable)."""
-    return (fs_list, fs_stat, fs_read, fs_write, fs_delete)
+    return (fs_list, fs_stat, fs_read, fs_write, fs_delete, fs_search)
