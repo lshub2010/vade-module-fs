@@ -82,7 +82,7 @@ def test_documented_limits():
 
 def test_every_tool_is_decorated_and_unique():
     names = [fn.tool_meta["name"] for fn in tools.all_tools()]
-    assert names == ["fs_list", "fs_stat", "fs_read", "fs_write", "fs_delete"]
+    assert names == ["fs_list", "fs_stat", "fs_read", "fs_write", "fs_delete", "fs_search"]
     assert len(names) == len(set(names))
     for fn in tools.all_tools():
         assert fn.__name__ == fn.tool_meta["name"]
@@ -101,8 +101,8 @@ def test_risk_and_idempotency_are_declared_per_tool():
     assert meta["fs_write"]["idempotent"] is False
     assert meta["fs_delete"]["risk"] == "high"
     assert meta["fs_delete"]["idempotent"] is True
-    for name in ("fs_list", "fs_stat", "fs_read"):
-        assert meta[name]["risk"] == "low"
+    for name in ("fs_list", "fs_stat", "fs_read", "fs_search"):
+        assert meta[name]["risk"] == "medium"
         assert meta[name]["idempotent"] is True
 
 
@@ -538,3 +538,59 @@ def test_list_kind_covers_regular_files_and_directories(box: Sandbox):
     kinds = {entry["name"]: entry["kind"] for entry in tools.fs_list(".")["entries"]}
     assert kinds == {"a.txt": "file", "d": "dir"}
     assert stat_module.S_ISREG(os.stat(box.root / "a.txt").st_mode)
+
+
+def test_search_returns_only_relative_names_in_the_chosen_folder(box: Sandbox):
+    notes = box.root / "notes"
+    (notes / "draft").mkdir(parents=True)
+    (notes / "draft" / "你好.md").write_text("not in output")
+    (notes / "a.md").touch()
+    (notes / "b.txt").touch()
+    (box.root / "other.md").touch()
+    (notes / "alias").symlink_to(notes / "draft", target_is_directory=True)
+    assert tools.fs_search("*.md", "notes", 2) == {"matches": ["a.md", "draft/你好.md"], "truncated": False}
+    assert tools.fs_search("*.md", "notes", 1) == {"matches": ["a.md"], "truncated": True}
+    assert tools.fs_search("*.py") == {"matches": [], "truncated": False}
+
+
+@pytest.mark.parametrize("pattern,limit", [("", 1), ("docs/*.md", 1), ("x" * 256, 1), (None, 1),
+                                            ("*", 0), ("*", 201), ("*", True)])
+def test_search_validates_before_traversal(pattern, limit):
+    _failure("INVALID_ARGUMENT", tools.fs_search, pattern, "", limit)
+
+
+def test_search_and_read_observe_protected_names(box: Sandbox):
+    (box.root / ".git").mkdir()
+    (box.root / ".git" / "config").touch()
+    (box.root / ".env.local").touch()
+    (box.root / "id_rsa").touch()
+    assert tools.fs_search("*")["matches"] == []
+    assert tools.fs_list(".")["entries"] == []
+    _failure("PERMISSION_DENIED", tools.fs_stat, ".env.local")
+    _failure("PERMISSION_DENIED", tools.fs_search, "*", ".git")
+
+
+def test_search_requires_a_scoped_root(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("FS_DATA_DIR", raising=False)
+    monkeypatch.delenv("FS_ROOTS", raising=False)
+    _failure("PERMISSION_DENIED", tools.fs_search, "*.txt")
+    monkeypatch.setenv("FS_ROOTS", "/")
+    _failure("PERMISSION_DENIED", tools.fs_search, "*.txt")
+
+
+def test_search_reports_all_budgets(box: Sandbox, monkeypatch: pytest.MonkeyPatch):
+    (box.root / "task").mkdir()
+    (box.root / "task" / "z").touch()
+    for index in range(4):
+        (box.root / f"entry-{index}.md").touch()
+    with monkeypatch.context() as mp:
+        mp.setattr(tools, "MAX_SEARCH_DEPTH", 0)
+        found = tools.fs_search("*")
+        assert found["truncated"] and "task/z" not in found["matches"]
+    with monkeypatch.context() as mp:
+        mp.setattr(tools, "MAX_SEARCH_ENTRIES", 2)
+        found = tools.fs_search("*")
+        assert found["truncated"] and len(found["matches"]) <= 2
+    monkeypatch.setattr(tools, "MAX_RESULT_BYTES", 59)
+    found = tools.fs_search("*")
+    assert found["truncated"] and _wire_size(found) <= 59
