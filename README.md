@@ -4,6 +4,9 @@
 模块的价值不在六个工具，而在那条边界：`../../etc/passwd`、绝对路径越界、
 指向外部的软链，全部必须在 `Path.resolve()` 之后被拒。
 
+本模块独立开发、测试和部署。业务实现只在本仓，跨模块协作由 Core 路由，不直接调用其他模块。
+`--check` 是本地清单检查，不证明联网或审批已通过；`--standalone` **不经过 Core 审批**，仅对受信输入使用。
+
 ## 工具
 
 | 工具 | 逻辑面 | 签名 | 结果 | risk | idempotent |
@@ -141,7 +144,7 @@ raise ToolFailure("PERMISSION_DENIED", "path escapes the configured roots")
 ## 布局
 
 ```
-modules/fs/
+vade-module-fs/
 ├── manifest.json            generated — never hand-edited
 ├── pyproject.toml
 ├── src/fs_module/
@@ -149,7 +152,7 @@ modules/fs/
 │   └── server.py            ModuleApp + ToolSpec, only forwards
 ├── tests/test_tools.py      runs without vade-sdk installed
 ├── tests/test_server.py     skipped when vade-sdk is missing
-├── Dockerfile               build from the REPO ROOT (needs sdk/python)
+├── Dockerfile               build from this module repository
 └── data/                    module key lives here (gitignored, volume it)
 ```
 
@@ -160,12 +163,13 @@ modules/fs/
 ## 运行
 
 ```bash
-# 在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 ../wheels。
-# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
-# Python 绑定和本机原生库；只用独立模式可省略 [core]。
-python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
+# 在本模块独立仓内用自己的 Python 3.12 虚拟环境。../wheels 只放一个
+# 经校验且符合 pyproject.toml 版本约束的 SDK wheel，不能用 Core 的 venv。
+python -m pip install ../wheels/vade_sdk-*.whl -e '.[core]'
+python -m pip check
+python -m pip install pytest pytest-asyncio
 
-pytest tests -q         # 70 passed（无 core；无 SDK 时 server 测试 skip）
+python -m pytest tests -q -rs
 python -m fs_module --check        # exit 0，并把 manifest 打到 stdout
 
 FS_ROOTS=/data/workspace \
@@ -185,12 +189,15 @@ PYTHONPATH=src python -m fs_module --print-manifest > manifest.json
 PYTHONPATH=src python -m fs_module --print-manifest | diff - manifest.json   # 空
 ```
 
-连 core（需要 core 白名单里有这个模块的 key，且 core 的 Noise 公钥已知）：
+连接 Core 还需要同构建、同平台的 C-01 绑定目录（`vade_protocol.py` 与配套原生库）在 `PYTHONPATH`。
+先将**本实例**公钥加入 Core 白名单，妥善保存对应的 `MODULE_KEY_PATH`；设置可信的 `CORE_PUBLIC_KEY`
+（Noise 公钥，64 位十六进制）及 `VADE_CORE_URL`（证书受信、主机名匹配的 `wss://` 地址）。
+不要用浏览器配对码、管理员令牌或 TLS 指纹替代公钥。
 
 ```bash
-CORE_PUBLIC_KEY=<64 hex> MODULE_KEY_PATH=data/module.key \
+CORE_PUBLIC_KEY="${CORE_PUBLIC_KEY:?}" MODULE_KEY_PATH=data/module.key \
   FS_ROOTS=/data/workspace \
-  python -m fs_module --core wss://127.0.0.1:8443
+  python -m fs_module --core "${VADE_CORE_URL:?}"
 ```
 
 `concurrency="exclusive"`：一个实例独占根目录。两个实例会互写同一批文件，而
@@ -214,15 +221,41 @@ v1 传输**没有分片**，一帧明文上限 65519 字节（`FRAME_PLAINTEXT_B
 
 ## 容器
 
+在**本模块仓库根目录**构建，不依赖 Core 的源码树。使用全新的 `dist/container`，只放一个
+满足 `pyproject.toml` 约束且已核验的 SDK wheel，以及经审核的目标 Linux 架构依赖。
+下例在目标架构的 Linux Docker 主机上执行（POSIX shell）：
+
 ```bash
-docker build -f modules/fs/Dockerfile -t vade/fs:dev .
-docker run --rm -v /tmp/agent:/data/workspace vade/fs:dev \
-  --standalone fs_list --args '{"path":"."}'
+set -eu
+mkdir -p dist
+mkdir dist/container
+cp ../wheels/vade_sdk-*.whl dist/container/
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/dist/container:/wheels" \
+  python:3.12-slim python -m pip download --no-cache-dir --only-binary=:all: \
+  -d /wheels 'setuptools>=68' wheel packaging 'websockets>=13' 'cryptography>=42'
+docker build -t vade-fs:local .
+docker run --rm --network=none vade-fs:local --check
 ```
 
-镜像里 `FS_DATA_DIR=FS_ROOTS=/data/workspace`，uid 10001，`/data` 之外没有可写层；
-`MODULE_KEY_PATH=/data/module.key` 必须挂卷持久化，否则指纹变化会被 core 拒绝
-（AMEND-01）。
+**可选：用已核验的一对发行 wheel 构建。** 默认源码构建仍遵守 `pyproject.toml`，不能仅替换为不兼容的新版 SDK。
+如已有配套发行制品，用全新的 `dist/container`，放入上述依赖 wheel，以及同批的一个 `vade_sdk-*.whl`
+和一个 `fs_module-*.whl`。当前检出的 `manifest.json` 必须与发行模块一致。
+从独立可信的核验记录取得两份小写 SHA-256，不要把待验证文件的自算值当作信任依据。
+此模式直接安装这对 wheel，不修改源码版本或跳过依赖检查。摘要缺失/错误、依赖不匹配、清单不一致都会停止构建。
+
+```bash
+docker build --build-arg VADE_SDK_SHA256="${VADE_SDK_SHA256:?}" \
+  --build-arg VADE_MODULE_SHA256="${VADE_MODULE_SHA256:?}" -t vade-fs:pair .
+docker run --rm --network=none vade-fs:pair --check
+```
+
+下载步骤要访问软件源；镜像中的 pip **只使用本地 wheel**。镜像自带 SDK，入口直接接收模块参数。
+联机时给每个实例挂独立持久卷 `/data`（uid 10001 可写，保留 `/data/module.key`），将匹配的 Linux
+C-01 绑定目录只读挂到 `/opt/vade-protocol`。运行时传入 `CORE_PUBLIC_KEY` 和 `--core wss://…`，
+不要在构建上下文放 Core 配置、实例私钥或凭据。裸进程与容器的真实调用一致性须另验。
+
+`FS_DATA_DIR` 与 `FS_ROOTS` 默认指向 `/data/workspace`，业务目录不要包含密钥。
+只挂载允许访问的工作区；避免挂载宿主机根目录或给容器额外权限。
 
 ## 两条不变量
 

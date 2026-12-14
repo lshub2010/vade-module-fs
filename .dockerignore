@@ -1,0 +1,7 @@
+# No checkout history, local configuration, private keys, or runtime data.
+**
+!Dockerfile
+!pyproject.toml
+!manifest.json
+!src/fs_module/*.py
+!dist/container/*.whl
