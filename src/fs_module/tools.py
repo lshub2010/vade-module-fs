@@ -7,10 +7,10 @@ anything:
 * the path is resolved with `Path.resolve()` — `..`, absolute paths and
   symlinks are therefore judged by where they *really* point, not by how they
   are spelled;
-* the resolved path must be inside one of the roots from `FS_ROOTS`
-  (default: `FS_DATA_DIR`), compared with `Path.is_relative_to` — never a
+* the resolved path must be inside the private workspace, or in standalone
+  mode inside a root from `FS_ROOTS` (default: `FS_DATA_DIR`), compared with `Path.is_relative_to` — never a
   string prefix (`/data/workspace-evil` must not pass for `/data/workspace`);
-* the roots themselves are resolved too (a root may be a symlink);
+* standalone roots may be symlinks; the reviewed private profile may not;
 * no roots configured means every call is refused: the module fails closed.
 
 Error messages carry the *root-relative* path only. A host path leaking into a
@@ -28,6 +28,10 @@ import shutil
 import stat as stat_module
 from pathlib import Path
 from typing import Any, Callable
+
+from .workspace import PrivateWorkspace
+
+_managed: PrivateWorkspace | None = None
 
 __all__ = [
     "tool",
@@ -155,10 +159,13 @@ def _split_roots(raw: str) -> list[str]:
 def configured_roots() -> tuple[Path, ...]:
     """Roots, resolved, from `FS_ROOTS` (default `FS_DATA_DIR`), per call.
 
+    The private profile uses a pinned dedicated root, never the environment.
     Read per call on purpose: a module started with an empty `FS_DATA_DIR` and
     later given a root must not need a restart, and a test can move the
     boundary without re-importing the module.
     """
+    if _managed is not None:
+        return (_managed.root,) if _managed.current() else ()
     raw = os.environ.get("FS_ROOTS")
     if raw is None:
         raw = os.environ.get("FS_DATA_DIR", "")
@@ -189,6 +196,8 @@ def resolve_path(path: Any) -> tuple[Path, Path, str]:
     if "\x00" in text:
         raise ToolFailure("INVALID_ARGUMENT", "path must not contain NUL bytes")
     roots = configured_roots()
+    if not roots and _managed is not None:
+        raise ToolFailure("PERMISSION_DENIED", "managed workspace unavailable")
     if not roots:
         raise ToolFailure(
             "PERMISSION_DENIED",
@@ -198,6 +207,8 @@ def resolve_path(path: Any) -> tuple[Path, Path, str]:
     candidate = Path(text)
     if any(_denied(part) for part in candidate.parts):
         raise ToolFailure("PERMISSION_DENIED", "path is protected")
+    if _managed is not None and not _managed.permits(candidate):
+        raise ToolFailure("PERMISSION_DENIED", "path is not permitted in this workspace")
     if not candidate.is_absolute():
         candidate = roots[0] / candidate
 
@@ -214,6 +225,8 @@ def resolve_path(path: Any) -> tuple[Path, Path, str]:
         # `Symlink loop from '<path>'`. A loop is a refusal, not a 500.
         raise ToolFailure("PERMISSION_DENIED", "path cannot be resolved") from None
 
+    if _managed is not None and (real != candidate or not _managed.current()):
+        raise ToolFailure("PERMISSION_DENIED", "managed workspace unavailable")
     for root in roots:
         if real == root or real.is_relative_to(root):
             if any(_denied(part) for part in real.relative_to(root).parts):
@@ -332,6 +345,9 @@ def fs_list(path: str) -> dict[str, Any]:
                     entry_stat = entry.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     continue  # vanished between scandir and stat
+                if _managed is not None and (entry.name.startswith(".") or not _managed.ordinary(entry_stat)):
+                    truncated = True
+                    continue
                 if entry.is_symlink():
                     kind = "symlink"
                 elif entry.is_dir(follow_symlinks=False):
@@ -599,6 +615,9 @@ def fs_search(pattern: str, root: str = "", limit: int = 50) -> dict[str, Any]:
                 try:
                     entry.name.encode("utf-8")
                 except UnicodeEncodeError:
+                    truncated = True
+                    continue
+                if _managed is not None and not _managed.ordinary(entry.stat(follow_symlinks=False)):
                     truncated = True
                     continue
                 if entry.is_dir(follow_symlinks=False):
