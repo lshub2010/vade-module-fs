@@ -1,18 +1,36 @@
 # fs module
 
-在**白名单根目录**内提供 `list` / `stat` / `read` / `write` / `delete`。
-模块的价值不在五个工具，而在那条边界：`../../etc/passwd`、绝对路径越界、
+[主项目](https://github.com/lshub2010/Vade) · [配对与部署](https://github.com/lshub2010/Vade/blob/dev_gingshan/docs/DEPLOYMENT.zh-CN.md) · [下载与校验](https://github.com/lshub2010/Vade/releases)
+
+本分支面向 **Vade 0.10.0**。安装同次构建的 `vade-sdk==0.10.0` 和
+`fs-module==1.0.0+sdk0100`，再运行 `python -m fs_module --check` 核对清单。
+清单中的模块功能版本仍为 `1.0.0`。连接 Core 还需要匹配的协议库和 SDK 的 `core` 可选依赖。
+
+在**白名单根目录**内提供 `list` / `stat` / `read` / `write` / `delete` / `search`。
+模块的价值不在六个工具，而在那条边界：`../../etc/passwd`、绝对路径越界、
 指向外部的软链，全部必须在 `Path.resolve()` 之后被拒。
+
+本模块独立开发、测试和部署。业务实现只在本仓，跨模块协作由 Core 路由，不直接调用其他模块。
+`--check` 是本地清单检查，不证明联网或审批已通过；`--standalone` **不经过 Core 审批**，仅对受信输入使用。
 
 ## 工具
 
 | 工具 | 逻辑面 | 签名 | 结果 | risk | idempotent |
 |---|---|---|---|---|---|
-| `fs_list` | `fs.list` | `fs_list(path: str)` | `{entries:[{name,kind,size,mtime}], truncated}` | low | true |
-| `fs_stat` | `fs.stat` | `fs_stat(path: str)` | `{kind,size,mtime,mode}` | low | true |
-| `fs_read` | `fs.read` | `fs_read(path: str, max_bytes: int = 32768)` | `{text,bytes,truncated}` | low | true |
+| `fs_list` | `fs.list` | `fs_list(path: str)` | `{entries:[{name,kind,size,mtime}], truncated}` | medium | true |
+| `fs_stat` | `fs.stat` | `fs_stat(path: str)` | `{kind,size,mtime,mode}` | medium | true |
+| `fs_read` | `fs.read` | `fs_read(path: str, max_bytes: int = 32768)` | `{text,bytes,truncated}` | medium | true |
 | `fs_write` | `fs.write` | `fs_write(path: str, content: str, create_parents: bool = false)` | `{bytes,created}` | **high** | **false** |
 | `fs_delete` | `fs.delete` | `fs_delete(path: str, recursive: bool = false)` | `{deleted}` | **high** | true |
+| `fs_search` | `search_files` | `fs_search(pattern: str, root: str = "", limit: int = 50)` | `{matches: [str], truncated}` | medium | true |
+
+按 REQ-001 A14，只读工具标为 medium，写入和删除仍为 high。搜索按文件名（如
+`*.md`）匹配，仅返回相对于搜索起点的普通文件路径，不读文件内容、不往下跟随软链。
+限制为 1–200 个结果、8 层子目录、累计扫描 10000 个目录项及 48 KiB JSON；超限或
+子目录不可访问时 `truncated: true`。各入口拒绝整卷根目录配置，屏蔽
+`.ssh`、`.git`、`.env`、`.env.*`、`id_rsa`。搜索还会跳过隐藏项。
+仍须为 FS_ROOTS 配置专用非敏感目录。搜索使用 Linux/macOS 的目录文件描述符；
+缺少安全遍历原语时返回 `UNSUPPORTED`。
 
 **名字为什么是下划线**：SDK 的 `ToolSpec` 只接受 `^[a-z][a-z0-9_]{0,63}$`，
 `.` 不合法，所以 `fs.list` 在 manifest 里的真名是 `fs_list`；module_id 是
@@ -30,7 +48,7 @@
 
 ## 安全模型（本模块的重点）
 
-### 1. 白名单根
+### 1. 独立启动的白名单根
 
 ```bash
 FS_ROOTS=/data/workspace:/tmp/agent     # ':' 分隔，按声明顺序匹配
@@ -129,10 +147,41 @@ raise ToolFailure("PERMISSION_DENIED", "path escapes the configured roots")
 - `stat` 报告**解析后**的对象：`stat("link")` 看到的是目标文件，而 `list` 看到的是
   `kind=symlink` 的目录项。两者回答的是不同问题，README 明确写出来而不是让它成为惊喜。
 
+## Core 本机安装：可选的专用工作区（D112 格式 2 候选）
+
+只需让 Agent 在一个独立、非敏感的空目录里存取文件时，可选此方式。若要访问既有文档目录，
+请继续独立部署并设置 `FS_ROOTS`。**不要**把用户目录或密钥等挂到这里。
+
+1. 在独立审核的 Linux/macOS 主机上，用 Core RFC-0031 格式 2 的安装流程。审核本模块、
+   SDK、绑定和全部依赖。模块标识 `com.example.fs`、示例实例 `main`、入口 `fs_module`、
+   清单版本 `1.0.0`，来源可标 `public-profile-fs-private`。来源标签不代表授权。
+2. `com.example.fs/main/launch.json` 必须为下列**精确字节**（可带一个末尾 LF）。
+   配套有限取值表为 `{"format":[1],"workspace":["private"]}`。按实际字节计算摘要，按
+   RFC-0031 同时锁定包清单及独立审核的 `public-profiles.json`，保持只读。
+   不提供 CLI 选择、主机路径、密钥或环境变量。格式 1 不会启用此工作区。
+
+   ```json
+   {"format":1,"workspace":"private"}
+   ```
+
+3. 在已登记原生设备的管理页，选择「安装模块与查看状态」，核对 Core、模块、实例、版本和
+   整项 SHA-256，再确认安装。浏览器不能代办。看到「已认证连接」只证明接入，不证明读写成功。
+   在会话中请求列出 `.`，再写入一份无敏感内容的测试文本，按提示单次批准，读回核对。
+   单独审批仍有效；拒绝不会写入。不要凭工具名或标签自动放行。
+4. 固定根是模块私有数据目录下的 `workspace/`，与登记密钥和收据**同级而非包含它们**。
+   只使用相对路径；不接受上级目录、点开头的名称、软链、硬链接文件、非私有目录或文件。
+   同一实例的会话共享这里的文件，不是每会话一份。根在缺失时创建，重启复用原目录；
+   删除它会丢失内容。撤销连接不清空数据，单独离线备份并按主机保留政策管理。
+5. 运行条件：非 root 专用服务账户、仅该模块写入工作区、固定私有目录（0700），
+   运行时禁止其他进程改写或挂载工作区。在不满足条件的机器上应选择独立账户或容器。
+   **同账户不构成 OS 沙箱**，不防同权限的其他进程并发替换文件。核验或启动不通过时
+   不会退回环境变量配置；先停用或撤销登录设备管理页中的模块登记，按 RFC-0031 排查，
+   不要替换收据、重写密钥或自动重发邀请。
+
 ## 布局
 
 ```
-modules/fs/
+vade-module-fs/
 ├── manifest.json            generated — never hand-edited
 ├── pyproject.toml
 ├── src/fs_module/
@@ -140,7 +189,7 @@ modules/fs/
 │   └── server.py            ModuleApp + ToolSpec, only forwards
 ├── tests/test_tools.py      runs without vade-sdk installed
 ├── tests/test_server.py     skipped when vade-sdk is missing
-├── Dockerfile               build from the REPO ROOT (needs sdk/python)
+├── Dockerfile               build from this module repository
 └── data/                    module key lives here (gitignored, volume it)
 ```
 
@@ -151,10 +200,13 @@ modules/fs/
 ## 运行
 
 ```bash
-pip install -e sdk/python          # 或 pip install "vade-sdk==0.1.*"
-pip install -e modules/fs
+# 在本模块独立仓内用自己的 Python 3.12 虚拟环境。../wheels 只放一个
+# 经校验且符合 pyproject.toml 版本约束的 SDK wheel，不能用 Core 的 venv。
+python -m pip install ../wheels/vade_sdk-*.whl -e '.[core]'
+python -m pip check
+python -m pip install pytest pytest-asyncio
 
-pytest modules/fs/tests -q         # 70 passed（无 core；无 SDK 时 server 测试 skip）
+python -m pytest tests -q -rs
 python -m fs_module --check        # exit 0，并把 manifest 打到 stdout
 
 FS_ROOTS=/data/workspace \
@@ -174,12 +226,15 @@ PYTHONPATH=src python -m fs_module --print-manifest > manifest.json
 PYTHONPATH=src python -m fs_module --print-manifest | diff - manifest.json   # 空
 ```
 
-连 core（需要 core 白名单里有这个模块的 key，且 core 的 Noise 公钥已知）：
+连接 Core 还需要同构建、同平台的 C-01 绑定目录（`vade_protocol.py` 与配套原生库）在 `PYTHONPATH`。
+先将**本实例**公钥加入 Core 白名单，妥善保存对应的 `MODULE_KEY_PATH`；设置可信的 `CORE_PUBLIC_KEY`
+（Noise 公钥，64 位十六进制）及 `VADE_CORE_URL`（证书受信、主机名匹配的 `wss://` 地址）。
+不要用浏览器配对码、管理员令牌或 TLS 指纹替代公钥。
 
 ```bash
-CORE_PUBLIC_KEY=<64 hex> MODULE_KEY_PATH=data/module.key \
+CORE_PUBLIC_KEY="${CORE_PUBLIC_KEY:?}" MODULE_KEY_PATH=data/module.key \
   FS_ROOTS=/data/workspace \
-  python -m fs_module --core wss://127.0.0.1:8443
+  python -m fs_module --core "${VADE_CORE_URL:?}"
 ```
 
 `concurrency="exclusive"`：一个实例独占根目录。两个实例会互写同一批文件，而
@@ -203,15 +258,41 @@ v1 传输**没有分片**，一帧明文上限 65519 字节（`FRAME_PLAINTEXT_B
 
 ## 容器
 
+在**本模块仓库根目录**构建，不依赖 Core 的源码树。使用全新的 `dist/container`，只放一个
+满足 `pyproject.toml` 约束且已核验的 SDK wheel，以及经审核的目标 Linux 架构依赖。
+下例在目标架构的 Linux Docker 主机上执行（POSIX shell）：
+
 ```bash
-docker build -f modules/fs/Dockerfile -t vade/fs:dev .
-docker run --rm -v /tmp/agent:/data/workspace vade/fs:dev \
-  --standalone fs_list --args '{"path":"."}'
+set -eu
+mkdir -p dist
+mkdir dist/container
+cp ../wheels/vade_sdk-*.whl dist/container/
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/dist/container:/wheels" \
+  python:3.12-slim python -m pip download --no-cache-dir --only-binary=:all: \
+  -d /wheels 'setuptools>=68' wheel packaging 'websockets>=13' 'cryptography>=42'
+docker build -t vade-fs:local .
+docker run --rm --network=none vade-fs:local --check
 ```
 
-镜像里 `FS_DATA_DIR=FS_ROOTS=/data/workspace`，uid 10001，`/data` 之外没有可写层；
-`MODULE_KEY_PATH=/data/module.key` 必须挂卷持久化，否则指纹变化会被 core 拒绝
-（AMEND-01）。
+**可选：用已核验的一对发行 wheel 构建。** 默认源码构建仍遵守 `pyproject.toml`，不能仅替换为不兼容的新版 SDK。
+如已有配套发行制品，用全新的 `dist/container`，放入上述依赖 wheel，以及同批的一个 `vade_sdk-*.whl`
+和一个 `fs_module-*.whl`。当前检出的 `manifest.json` 必须与发行模块一致。
+从独立可信的核验记录取得两份小写 SHA-256，不要把待验证文件的自算值当作信任依据。
+此模式直接安装这对 wheel，不修改源码版本或跳过依赖检查。摘要缺失/错误、依赖不匹配、清单不一致都会停止构建。
+
+```bash
+docker build --build-arg VADE_SDK_SHA256="${VADE_SDK_SHA256:?}" \
+  --build-arg VADE_MODULE_SHA256="${VADE_MODULE_SHA256:?}" -t vade-fs:pair .
+docker run --rm --network=none vade-fs:pair --check
+```
+
+下载步骤要访问软件源；镜像中的 pip **只使用本地 wheel**。镜像自带 SDK，入口直接接收模块参数。
+联机时给每个实例挂独立持久卷 `/data`（uid 10001 可写，保留 `/data/module.key`），将匹配的 Linux
+C-01 绑定目录只读挂到 `/opt/vade-protocol`。运行时传入 `CORE_PUBLIC_KEY` 和 `--core wss://…`，
+不要在构建上下文放 Core 配置、实例私钥或凭据。裸进程与容器的真实调用一致性须另验。
+
+`FS_DATA_DIR` 与 `FS_ROOTS` 默认指向 `/data/workspace`，业务目录不要包含密钥。
+只挂载允许访问的工作区；避免挂载宿主机根目录或给容器额外权限。
 
 ## 两条不变量
 

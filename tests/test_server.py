@@ -213,3 +213,16 @@ def test_print_manifest_is_byte_identical_to_the_committed_file():
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == (MODULE_ROOT / "manifest.json").read_text(encoding="utf-8")
+
+
+def test_search_standalone_and_manifest(app, tmp_path):
+    (tmp_path / "notes.md").touch()
+    spec = app.tool("fs_search")
+    assert spec.risk == "medium" and spec.idempotent and spec.timeout_ms == 30_000
+    assert spec.input_schema["properties"]["limit"]["default"] == 50
+    result = subprocess.run(
+        [sys.executable, "-m", "fs_module", "--standalone", "fs_search", "--args", '{"pattern":"*.md"}'],
+        cwd=MODULE_ROOT, env=_cli_env(FS_ROOTS=str(tmp_path)), capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["result"] == {"matches": ["notes.md"], "truncated": False}
